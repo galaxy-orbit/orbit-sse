@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { sseResponse, formatMessage, SseHub, type SseMessage } from './sse';
+import { Sse, SSE_METADATA, SSE_ROUTE_PATH_METADATA, SSE_ROUTE_METHOD_METADATA } from './sse.controller';
 
 describe('sse formatMessage', () => {
   test('data only', () => {
@@ -61,5 +62,21 @@ describe('SseHub', () => {
     hub.broadcast({ data: 'b' });
     expect(received).toEqual(['a']);
     expect(hub.subscriberCount()).toBe(0);
+  });
+});
+
+
+describe('@Sse decorator', () => {
+  test('sets SSE metadata and GET route metadata so core discovers the handler', () => {
+    class EventsController {
+      @Sse('events')
+      stream() {}
+    }
+
+    const proto = EventsController.prototype;
+    expect(Reflect.getMetadata(SSE_METADATA, proto, 'stream')).toEqual({ path: 'events' });
+    expect(Reflect.getMetadata('orbit:sse', proto, 'stream')).toEqual({ path: 'events' });
+    expect(Reflect.getMetadata(SSE_ROUTE_PATH_METADATA, proto, 'stream')).toBe('events');
+    expect(Reflect.getMetadata(SSE_ROUTE_METHOD_METADATA, proto, 'stream')).toBe('GET');
   });
 });

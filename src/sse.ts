@@ -7,18 +7,58 @@ export interface SseMessage {
 
 const ENCODER = new TextEncoder();
 
+/** Normalize any async/sync iterable (or bare iterator) to an AsyncIterator. */
+function toAsyncIterator(source: AsyncIterable<SseMessage> | Iterable<SseMessage> | AsyncIterator<SseMessage>): AsyncIterator<SseMessage> {
+  const anySource = source as any;
+  if (typeof anySource[Symbol.asyncIterator] === 'function') {
+    return anySource[Symbol.asyncIterator]();
+  }
+  if (typeof anySource[Symbol.iterator] === 'function') {
+    const it = anySource[Symbol.iterator]();
+    return {
+      next: async () => it.next(),
+      return: it.return ? async () => it.return!() : undefined,
+      throw: it.throw ? async (e?: any) => it.throw!(e) : undefined,
+    } as AsyncIterator<SseMessage>;
+  }
+  return source as AsyncIterator<SseMessage>;
+}
+
 export function sseResponse(source: AsyncIterable<SseMessage> | Iterable<SseMessage>, options: { headers?: Record<string, string> } = {}): Response {
-  const stream = new ReadableStream({
+  const iterator = toAsyncIterator(source);
+  let cancelled = false;
+
+  const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       controller.enqueue(ENCODER.encode(': connected\n\n'));
       try {
-        for await (const message of source as AsyncIterable<SseMessage>) {
-          controller.enqueue(ENCODER.encode(formatMessage(message)));
+        while (!cancelled) {
+          const result = await iterator.next();
+          if (result.done || cancelled) break;
+          controller.enqueue(ENCODER.encode(formatMessage(result.value)));
         }
       } catch {
         // client disconnected or source errored — close cleanly
+      } finally {
+        try {
+          await iterator.return?.();
+        } catch {
+          // ignore cleanup failures
+        }
+        try {
+          controller.close();
+        } catch {
+          // stream already closed/cancelled
+        }
       }
-      controller.close();
+    },
+    async cancel() {
+      cancelled = true;
+      try {
+        await iterator.return?.();
+      } catch {
+        // ignore cleanup failures
+      }
     },
   });
 
@@ -55,7 +95,7 @@ export class SseHub {
   }
 
   broadcast(message: SseMessage): void {
-    for (const sub of this.subscribers) {
+    for (const sub of [...this.subscribers]) {
       try {
         sub(message);
       } catch {
@@ -68,27 +108,71 @@ export class SseHub {
     return this.subscribers.size;
   }
 
-  /** Create an infinite SSE Response bound to this hub (until client disconnects). */
+  /**
+   * Create an infinite SSE Response bound to this hub (until client disconnects
+   * or `response.__unsubscribe()` is called). Messages broadcast before the
+   * client pulls or between pulls are queued, never dropped. The subscription
+   * is removed when the stream is cancelled or closed.
+   */
   stream(options: { headers?: Record<string, string> } = {}): Response {
-    let push: ((message: SseMessage) => void) | undefined;
-    const source = {
-      [Symbol.asyncIterator]: () => ({
-        next: (): Promise<IteratorResult<SseMessage>> =>
-          new Promise((resolve) => {
-            push = (message) => resolve({ value: message, done: false });
-          }),
-      }),
-    };
-    const response = sseResponse(source as any, options);
-    // wire hub -> stream; cleanup on cancel
-    const unsubscribe = this.subscribe((message) => {
-      try {
-        push?.(message);
-      } catch {
-        this.unsubscribe(unsubscribe);
+    const queue: SseMessage[] = [];
+    let pending: ((result: IteratorResult<SseMessage>) => void) | null = null;
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
       }
-    });
-    (response as any).__unsubscribe = unsubscribe;
+      queue.length = 0;
+      if (pending) {
+        const resolve = pending;
+        pending = null;
+        resolve({ value: undefined as any, done: true });
+      }
+    };
+
+    const deliver = (message: SseMessage) => {
+      if (closed) return;
+      if (pending) {
+        const resolve = pending;
+        pending = null;
+        resolve({ value: message, done: false });
+      } else {
+        queue.push(message);
+      }
+    };
+
+    const source: AsyncIterable<SseMessage> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<SseMessage>> {
+            if (queue.length > 0) {
+              return Promise.resolve({ value: queue.shift()!, done: false });
+            }
+            if (closed) {
+              return Promise.resolve({ value: undefined as any, done: true });
+            }
+            return new Promise((resolve) => {
+              pending = resolve;
+            });
+          },
+          return(): Promise<IteratorResult<SseMessage>> {
+            close();
+            return Promise.resolve({ value: undefined as any, done: true });
+          },
+        };
+      },
+    };
+
+    const response = sseResponse(source, options);
+    unsubscribe = this.subscribe(deliver);
+    (response as any).__unsubscribe = () => {
+      close();
+    };
     return response;
   }
 
